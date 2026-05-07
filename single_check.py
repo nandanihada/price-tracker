@@ -1,7 +1,11 @@
 """
-Single price check - used by GitHub Actions (runs once per trigger).
-Unlike monitor.py which loops forever, this runs one check and exits.
-Uses browser scraper with requests fallback.
+Single price check - used by GitHub Actions.
+Runs once and exits. Uses multiple scraping strategies for reliability.
+
+Strategy order:
+1. Playwright browser (best for direct Amazon/Flipkart)
+2. Requests-based scraping (lighter fallback)
+3. Price aggregator sites (Google Shopping, Smartprix, 91mobiles)
 """
 
 import os
@@ -22,6 +26,51 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def get_price_multi_strategy(product_name: str, product_config: dict) -> dict:
+    """Try multiple strategies to get the price."""
+    
+    result = {
+        "product": product_name,
+        "amazon_price": None,
+        "flipkart_price": None,
+        "amazon_link": None,
+        "flipkart_link": None,
+    }
+
+    # Strategy 1: Playwright browser
+    try:
+        from browser_scraper import get_price_browser
+        browser_result = get_price_browser(product_name, product_config)
+        if browser_result.get("amazon_price") or browser_result.get("flipkart_price"):
+            logger.info(f"  ✓ Browser scraper worked for {product_name}")
+            return browser_result
+    except Exception as e:
+        logger.debug(f"  Browser failed: {e}")
+
+    # Strategy 2: Requests-based scraping
+    try:
+        from scraper import get_price as get_price_requests
+        req_result = get_price_requests(product_name, product_config)
+        if req_result.get("amazon_price") or req_result.get("flipkart_price"):
+            logger.info(f"  ✓ Requests scraper worked for {product_name}")
+            return req_result
+    except Exception as e:
+        logger.debug(f"  Requests failed: {e}")
+
+    # Strategy 3: Price aggregator sites (most reliable fallback)
+    try:
+        from price_api import get_price_from_aggregators
+        agg_result = get_price_from_aggregators(product_name)
+        if agg_result.get("amazon_price") or agg_result.get("flipkart_price"):
+            logger.info(f"  ✓ Aggregator sites worked for {product_name}")
+            return agg_result
+    except Exception as e:
+        logger.debug(f"  Aggregators failed: {e}")
+
+    logger.warning(f"  ✗ All strategies failed for {product_name}")
+    return result
+
+
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
@@ -34,45 +83,24 @@ def main():
     from price_store import PriceStore
     from notifier import TelegramNotifier
 
-    # Try browser scraper first
-    try:
-        from browser_scraper import get_price_browser, close_browser
-        use_browser = True
-        logger.info("Using Playwright browser scraper")
-    except Exception as e:
-        logger.warning(f"Browser scraper not available: {e}")
-        use_browser = False
-
-    from scraper import get_price as get_price_requests
-
     notifier = TelegramNotifier(token, chat_id)
     store = PriceStore()
 
     alerts_sent = 0
     successful = 0
+    total = len(PRODUCTS)
+
+    logger.info(f"Starting price check for {total} products...")
 
     for product_name, product_config in PRODUCTS.items():
         try:
             logger.info(f"Checking: {product_name}")
 
-            # Try browser first, fallback to requests
-            price_data = None
-            if use_browser:
-                try:
-                    price_data = get_price_browser(product_name, product_config)
-                    if not price_data["amazon_price"] and not price_data["flipkart_price"]:
-                        price_data = None
-                except Exception:
-                    price_data = None
-
-            if not price_data:
-                price_data = get_price_requests(product_name, product_config)
-
+            price_data = get_price_multi_strategy(product_name, product_config)
             amazon_price = price_data["amazon_price"]
             flipkart_price = price_data["flipkart_price"]
 
             if not amazon_price and not flipkart_price:
-                logger.warning(f"No price found for {product_name}")
                 continue
 
             successful += 1
@@ -113,21 +141,30 @@ def main():
         except Exception as e:
             logger.error(f"Error with {product_name}: {e}")
 
-    # Clean up browser
-    if use_browser:
-        try:
-            close_browser()
-        except Exception:
-            pass
+    # Close browser if it was used
+    try:
+        from browser_scraper import close_browser
+        close_browser()
+    except Exception:
+        pass
 
-    logger.info(f"Check complete. Successful: {successful}, Alerts: {alerts_sent}")
+    logger.info(f"Done. Found prices for {successful}/{total} products. Alerts: {alerts_sent}")
 
-    # Send summary
-    timestamp = datetime.now().strftime("%d %b %Y, %I:%M %p IST")
-    all_prices = store.get_all_current_prices()
-    if all_prices and successful > 0:
-        summary = notifier.format_summary(all_prices, timestamp)
-        notifier.send_message(summary)
+    # Send summary if we got any prices
+    if successful > 0:
+        timestamp = datetime.now().strftime("%d %b %Y, %I:%M %p IST")
+        all_prices = store.get_all_current_prices()
+        if all_prices:
+            summary = notifier.format_summary(all_prices, timestamp)
+            notifier.send_message(summary)
+    else:
+        notifier.send_message(
+            "⚠️ <b>Price Check Report</b>\n\n"
+            f"Could not fetch prices for any of the {total} products.\n"
+            "All scrapers were blocked. Will retry in 5 minutes.\n\n"
+            "This is common during non-sale periods. "
+            "During sales, sites are less aggressive with blocking."
+        )
 
 
 if __name__ == "__main__":
