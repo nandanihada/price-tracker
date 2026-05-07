@@ -1,0 +1,19 @@
+# Systemd service file for Oracle Cloud / any Linux VPS
+# Copy to: /etc/systemd/system/apple-monitor.service
+# Then: sudo systemctl enable apple-monitor && sudo systemctl start apple-monitor
+
+[Unit]
+Description=Apple Price Monitor Bot
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/price-monitor
+ExecStart=/usr/bin/python3 /home/ubuntu/price-monitor/monitor.py
+Restart=always
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
